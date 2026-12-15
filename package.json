@@ -1,0 +1,23 @@
+{
+  "name": "tuner",
+  "author": "jpears17",
+  "version": "1.0.0",
+  "keywords": ["pebble-app", "tuner", "guitar", "ukulele"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Tuner",
+    "uuid": "116568f9-a8a0-4974-b728-273dee5997b3",
+    "sdkVersion": "3",
+    "enableMultiJS": false,
+    "targetPlatforms": ["emery", "flint", "gabbro", "basalt", "chalk", "diorite"],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [],
+    "usesPermissions": ["WatchMicrophone"],
+    "resources": {
+      "media": []
+    }
+  }
+}
