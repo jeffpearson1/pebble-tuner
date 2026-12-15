@@ -1,12 +1,12 @@
-// Tuner: a guitar / ukulele / bass tuner for Pebble.
+// Tuner: a chromatic instrument tuner for Pebble.
 //
 // On watches with a raw-audio microphone (emery, flint, gabbro; SDK 4.44+)
-// it listens to the instrument and shows the note, how many cents sharp or
-// flat it is, and which string it matched. On older watches it falls back to
-// a reference mode that lists each string's note and frequency.
+// it listens to the instrument, finds the nearest note, and shows how many
+// cents sharp or flat it is. Works for any instrument or tuning. On older
+// watches it falls back to a reference mode that shows a note's frequency.
 //
-// Buttons: UP / DOWN change tuning. SELECT pauses / resumes listening (in
-// reference mode it steps through the strings).
+// Buttons: SELECT pauses / resumes listening. In reference mode UP / DOWN
+// change the note by a semitone and SELECT returns to A4.
 #include <pebble.h>
 #include "pitch.h"
 
@@ -16,35 +16,15 @@
 #define HAS_RAW_MIC 0
 #endif
 
-#define PERSIST_KEY_TUNING 1
-#define FRAME_MS 20               // the mic delivers 320 samples = 20 ms per callback
-#define FRAMES_PER_ANALYSIS 3     // analyse every 60 ms
+#define FRAMES_PER_ANALYSIS 3     // mic frames are 20 ms; analyse every 60 ms
 #define HOLD_FRAMES 75            // keep showing the last note for 1.5 s of silence
 #define IDLE_PAUSE_FRAMES 3000    // stop the mic after 60 s with no note (battery)
 #define IN_TUNE_CENTS 5
+#define NOTE_HYSTERESIS_CENTS 60  // stay on the current note until this far off
+#define REF_MIDI_DEFAULT 69       // A4 = 440 Hz
+#define REF_MIDI_MIN 24           // C1
+#define REF_MIDI_MAX 96           // C7
 #define ABS(x) ((x) < 0 ? -(x) : (x))
-
-// ---------------------------------------------------------------------------
-// Tunings (MIDI note numbers, listed in physical string order)
-
-typedef struct {
-  const char *name;
-  uint8_t count;   // 0 = chromatic (any note)
-  uint8_t midi[6];
-} Tuning;
-
-static const Tuning TUNINGS[] = {
-    {"Guitar", 6, {40, 45, 50, 55, 59, 64}},
-    {"Guitar Drop D", 6, {38, 45, 50, 55, 59, 64}},
-    {"Guitar DADGAD", 6, {38, 45, 50, 55, 57, 62}},
-    {"Guitar Open G", 6, {38, 43, 50, 55, 59, 62}},
-    {"Ukulele", 4, {67, 60, 64, 69}},
-    {"Ukulele Low G", 4, {55, 60, 64, 69}},
-    {"Baritone Uke", 4, {50, 55, 59, 64}},
-    {"Bass", 4, {28, 33, 38, 43}},
-    {"Chromatic", 0, {0}},
-};
-#define NUM_TUNINGS ((int)ARRAY_LENGTH(TUNINGS))
 
 static const char *NOTE_NAMES[12] = {"C", "C#", "D", "D#", "E", "F",
                                      "F#", "G", "G#", "A", "A#", "B"};
@@ -55,47 +35,50 @@ static const char *NOTE_NAMES[12] = {"C", "C#", "D", "D#", "E", "F",
 static Window *s_window;
 static Layer *s_canvas;
 
-static int s_tuning;
 static bool s_reference_mode = !HAS_RAW_MIC;
-static int s_ref_string;          // selected string in reference mode
+static int s_ref_midi = REF_MIDI_DEFAULT;
 
 static bool s_want_listen;        // user wants the mic on
 static bool s_listening;          // mic is actually running
 static const char *s_status;      // message shown when not listening
 
 static bool s_has_pitch;
-static float s_freq;              // latest smoothed frequency
-static int s_target_midi = -1;    // string / note we are tuning towards
-static int s_target_string = -1;  // index into the tuning, -1 for chromatic
-static float s_cents;             // smoothed offset from target
-static int s_hist_count;
+static float s_freq;              // latest (median-filtered) frequency
+static int s_note = -1;           // MIDI note we are closest to
+static float s_cents;             // smoothed offset from that note
 
 #if HAS_RAW_MIC
 static float s_hist[3];
+static int s_hist_count;
 static int s_frame_counter;
-static int s_suppress_frames;     // ignore audio right after our own vibration
-#endif
 static int s_silent_frames;
+static int s_suppress_frames;     // ignore audio right after our own vibration
 static int s_in_tune_count;
 static bool s_vibed;
+#endif
 
 // ---------------------------------------------------------------------------
 // Helpers
 
 static int round_f(float x) { return (int)(x + (x >= 0 ? 0.5f : -0.5f)); }
 
-static void note_label(int midi, char *buf, size_t len) {
-  snprintf(buf, len, "%s%d", NOTE_NAMES[midi % 12], midi / 12 - 1);
+static void note_label(int midi, char *buf, size_t len, bool octave) {
+  if (octave) {
+    snprintf(buf, len, "%s%d", NOTE_NAMES[midi % 12], midi / 12 - 1);
+  } else {
+    snprintf(buf, len, "%s", NOTE_NAMES[midi % 12]);
+  }
 }
 
 static void reset_reading(void) {
   s_has_pitch = false;
+  s_note = -1;
+#if HAS_RAW_MIC
   s_hist_count = 0;
-  s_target_midi = -1;
-  s_target_string = -1;
   s_in_tune_count = 0;
   s_vibed = false;
   s_silent_frames = 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -113,42 +96,34 @@ static float median3(float a, float b, float c) {
 }
 
 static void handle_frequency(float freq) {
-  const Tuning *t = &TUNINGS[s_tuning];
-
   // Median of the last three estimates rejects one-off glitches.
   s_hist[s_hist_count % 3] = freq;
   s_hist_count++;
   if (s_hist_count >= 3) freq = median3(s_hist[0], s_hist[1], s_hist[2]);
 
-  int target, string_idx = -1;
-  if (t->count == 0) {
-    target = 69 + round_f(12.0f * pitch_log2(freq / 440.0f));
-  } else {
-    target = t->midi[0];
-    string_idx = 0;
-    float best = ABS(cents_between(freq, target));
-    for (int i = 1; i < t->count; i++) {
-      float c = ABS(cents_between(freq, t->midi[i]));
-      if (c < best) { best = c; target = t->midi[i]; string_idx = i; }
-    }
+  // Nearest note, but stick with the current one near the half-way point so
+  // the display doesn't flicker between two notes.
+  int note = 69 + round_f(12.0f * pitch_log2(freq / 440.0f));
+  if (s_has_pitch && s_note >= 0 && note != s_note &&
+      ABS(cents_between(freq, s_note)) < NOTE_HYSTERESIS_CENTS) {
+    note = s_note;
   }
-  if (target < 0 || target > 127) return;
+  if (note < 0 || note > 127) return;
 
-  float cents = cents_between(freq, target);
-  if (target != s_target_midi || string_idx != s_target_string || !s_has_pitch) {
+  float cents = cents_between(freq, note);
+  if (note != s_note || !s_has_pitch) {
     s_cents = cents;
     s_in_tune_count = 0;
     s_vibed = false;
   } else {
     s_cents = 0.6f * s_cents + 0.4f * cents;
   }
-  s_target_midi = target;
-  s_target_string = string_idx;
+  s_note = note;
   s_freq = freq;
   s_has_pitch = true;
   s_silent_frames = 0;
 
-  // One short buzz when the string settles in tune.
+  // One short buzz when the note settles in tune.
   if (ABS(s_cents) < IN_TUNE_CENTS - 1) {
     if (++s_in_tune_count == 5 && !s_vibed) {
       static const uint32_t segs[] = {60};
@@ -289,33 +264,9 @@ static void draw_gauge(GContext *ctx, GRect box, bool show_marker, float cents, 
   }
 }
 
-static void draw_strings(GContext *ctx, GRect box, const Tuning *t, int highlight,
-                         bool in_tune, GFont font) {
-  if (t->count == 0) {
-    draw_text(ctx, "Any note", font, box, GTextAlignmentCenter);
-    return;
-  }
-  int slot = box.size.w / t->count;
-  for (int i = 0; i < t->count; i++) {
-    GRect cell = GRect(box.origin.x + i * slot, box.origin.y, slot, box.size.h);
-    const char *name = NOTE_NAMES[t->midi[i] % 12];
-    if (i == highlight) {
-      graphics_context_set_fill_color(ctx, accent_color(in_tune));
-      graphics_fill_rect(ctx, grect_inset(cell, GEdgeInsets(1, 2)), 4, GCornersAll);
-      graphics_context_set_text_color(ctx, GColorBlack);
-    } else {
-      graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
-    }
-    draw_text(ctx, name, font, GRect(cell.origin.x, cell.origin.y - 3, cell.size.w, cell.size.h + 3),
-              GTextAlignmentCenter);
-  }
-  graphics_context_set_text_color(ctx, GColorWhite);
-}
-
 static void canvas_update(Layer *layer, GContext *ctx) {
   GRect b = layer_get_unobstructed_bounds(layer);
-  const Tuning *t = &TUNINGS[s_tuning];
-  bool big = b.size.h >= 150;
+  bool big = b.size.h >= 120;
   int inset = PBL_IF_ROUND_ELSE(b.size.w / 8, 4);
 
   GRect acc = GRectZero;
@@ -324,43 +275,35 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   has_acc = layer_get_mic_accessory_bounds(layer, &acc);
 #endif
 
-  GFont f_title = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
   GFont f_note = fonts_get_system_font(big ? FONT_KEY_BITHAM_42_BOLD : FONT_KEY_BITHAM_30_BLACK);
+  GFont f_side = fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD);
   GFont f_info = fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD);
   GFont f_small = fonts_get_system_font(FONT_KEY_GOTHIC_18);
 
-  const int title_h = 22, note_h = big ? 48 : 36, info_h = 28, gauge_h = 18,
-            strings_h = 24, footer_h = has_acc ? 0 : 20;
-  int total = title_h + note_h + info_h + gauge_h + 6 + strings_h + footer_h;
+  const int note_h = big ? 50 : 38, info_h = 30, gauge_h = 18, footer_h = has_acc ? 0 : 22;
+  int total = note_h + info_h + gauge_h + 8 + footer_h;
   int y = b.origin.y + (b.size.h - total) / 2;
   int x = b.origin.x + inset, w = b.size.w - 2 * inset;
 
-  static char note_buf[16], info_buf[24], footer_buf[24];
+  static char note_buf[16], lower_buf[8], upper_buf[8], info_buf[24], footer_buf[24];
   const char *note = "--", *info = "", *footer = "";
+  int shown = -1;  // note whose neighbours are drawn beside it
   bool in_tune = false, marker = false;
-  int highlight = -1;
 
   if (s_reference_mode) {
-    int midi = t->count ? t->midi[s_ref_string % t->count] : 69;
-    highlight = t->count ? s_ref_string % t->count : -1;
-    note_label(midi, note_buf, sizeof(note_buf));
-    note = note_buf;
-    int hz100 = round_f(pitch_midi_to_freq(midi) * 100.0f);
+    shown = s_ref_midi;
+    int hz100 = round_f(pitch_midi_to_freq(s_ref_midi) * 100.0f);
     snprintf(info_buf, sizeof(info_buf), "%d.%02d Hz", hz100 / 100, hz100 % 100);
     info = info_buf;
-    footer = t->count ? "SELECT: next string" : "Reference pitch";
+    footer = "UP/DOWN: change note";
     in_tune = true;
   } else if (s_has_pitch) {
-    note_label(s_target_midi, note_buf, sizeof(note_buf));
-    note = note_buf;
+    shown = s_note;
     int c = round_f(s_cents);
     in_tune = ABS(c) <= IN_TUNE_CENTS;
     marker = true;
-    highlight = s_target_string;
     if (in_tune) {
       info = "In tune";
-    } else if (ABS(c) > 50) {
-      info = c < 0 ? "Tune up" : "Tune down";
     } else {
       snprintf(info_buf, sizeof(info_buf), "%+d cents", c);
       info = info_buf;
@@ -369,22 +312,28 @@ static void canvas_update(Layer *layer, GContext *ctx) {
     snprintf(footer_buf, sizeof(footer_buf), "%d.%d Hz", hz10 / 10, hz10 % 10);
     footer = footer_buf;
   } else if (s_listening) {
-    info = t->count ? "Play a string" : "Play a note";
+    info = "Play a note";
   } else {
     info = s_status ? s_status : "Paused";
     footer = s_want_listen ? "" : "SELECT to listen";
   }
 
-  graphics_context_set_text_color(ctx, GColorWhite);
-  draw_text(ctx, t->name, f_title, GRect(x, y - 2, w, title_h), GTextAlignmentCenter);
-  y += title_h;
-
-  if (s_has_pitch || s_reference_mode) {
+  // Note, with the neighbouring semitones either side (flat <- note -> sharp).
+  if (shown >= 0) {
+    note_label(shown, note_buf, sizeof(note_buf), true);
+    note = note_buf;
+    note_label((shown + 11) % 12, lower_buf, sizeof(lower_buf), false);
+    note_label((shown + 1) % 12, upper_buf, sizeof(upper_buf), false);
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite));
+    int side_y = y + (note_h - 30) / 2 - 2;
+    draw_text(ctx, lower_buf, f_side, GRect(x, side_y, w / 4, 30), GTextAlignmentLeft);
+    draw_text(ctx, upper_buf, f_side, GRect(x + w - w / 4, side_y, w / 4, 30), GTextAlignmentRight);
     graphics_context_set_text_color(ctx, in_tune ? accent_color(true) : GColorWhite);
   } else {
     graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite));
   }
-  draw_text(ctx, note, f_note, GRect(x, y - (big ? 10 : 6), w, note_h + 10), GTextAlignmentCenter);
+  draw_text(ctx, note, f_note, GRect(x + w / 6, y - (big ? 10 : 6), w - w / 3, note_h + 10),
+            GTextAlignmentCenter);
   y += note_h;
 
   graphics_context_set_text_color(ctx, s_has_pitch ? accent_color(in_tune) : GColorWhite);
@@ -395,10 +344,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   if (!s_reference_mode) {
     draw_gauge(ctx, GRect(x + 6, y, w - 12, gauge_h), marker, s_cents, in_tune);
   }
-  y += gauge_h + 6;
-
-  draw_strings(ctx, GRect(x, y, w, strings_h), t, highlight, in_tune, f_title);
-  y += strings_h;
+  y += gauge_h + 8;
 
   if (has_acc) {
     draw_text(ctx, footer, f_small, GRect(acc.origin.x, acc.origin.y + (acc.size.h - 22) / 2,
@@ -411,20 +357,20 @@ static void canvas_update(Layer *layer, GContext *ctx) {
 // ---------------------------------------------------------------------------
 // Buttons
 
-static void change_tuning(int delta) {
-  s_tuning = (s_tuning + delta + NUM_TUNINGS) % NUM_TUNINGS;
-  persist_write_int(PERSIST_KEY_TUNING, s_tuning);
-  s_ref_string = 0;
-  reset_reading();
+static void change_ref_note(int delta) {
+  if (!s_reference_mode) return;
+  s_ref_midi += delta;
+  if (s_ref_midi < REF_MIDI_MIN) s_ref_midi = REF_MIDI_MIN;
+  if (s_ref_midi > REF_MIDI_MAX) s_ref_midi = REF_MIDI_MAX;
   layer_mark_dirty(s_canvas);
 }
 
-static void up_click(ClickRecognizerRef rec, void *ctx) { change_tuning(-1); }
-static void down_click(ClickRecognizerRef rec, void *ctx) { change_tuning(1); }
+static void up_click(ClickRecognizerRef rec, void *ctx) { change_ref_note(1); }
+static void down_click(ClickRecognizerRef rec, void *ctx) { change_ref_note(-1); }
 
 static void select_click(ClickRecognizerRef rec, void *ctx) {
   if (s_reference_mode) {
-    s_ref_string++;
+    s_ref_midi = REF_MIDI_DEFAULT;
   } else if (s_want_listen || s_listening) {
     s_want_listen = false;
     s_status = "Paused";
@@ -437,8 +383,8 @@ static void select_click(ClickRecognizerRef rec, void *ctx) {
 }
 
 static void click_config(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_UP, up_click);
-  window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, 150, up_click);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 150, down_click);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
 }
 
@@ -458,10 +404,6 @@ static void window_unload(Window *window) {
 }
 
 static void init(void) {
-  if (persist_exists(PERSIST_KEY_TUNING)) {
-    s_tuning = persist_read_int(PERSIST_KEY_TUNING);
-    if (s_tuning < 0 || s_tuning >= NUM_TUNINGS) s_tuning = 0;
-  }
   s_window = window_create();
   window_set_background_color(s_window, GColorBlack);
   window_set_click_config_provider(s_window, click_config);
